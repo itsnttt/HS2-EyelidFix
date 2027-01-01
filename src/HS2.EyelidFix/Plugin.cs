@@ -48,6 +48,7 @@ public sealed class EyelidUV : MonoBehaviour
     readonly float[] weights = new float[names.Length];
     sealed class Solutions
     {
+        public Vector3[] closing;
         public readonly Dictionary<int, Task<Vector2[]>> jobs = new Dictionary<int, Task<Vector2[]>>();
     }
     static readonly ConditionalWeakTable<Mesh, Solutions> cache = new ConditionalWeakTable<Mesh, Solutions>();
@@ -102,14 +103,24 @@ public sealed class EyelidUV : MonoBehaviour
         var uv = rest;
         var tri = triangles;
         bool close = names[slot].Contains("_close");
-        job = Task.Run(() => Solve(pos, uv, tri, delta, close));
+        if (solutions.closing == null) solutions.closing = ClosingDelta();
+        var closing = solutions.closing;
+        job = Task.Run(() => Solve(pos, uv, tri, delta, close, closing));
         solutions.jobs.Add(index, job);
         return job;
     }
-    static Vector2[] Solve(Vector3[] pos, Vector2[] uv, int[] tri, Vector3[] delta, bool ordinaryClose)
+    // Full closure of both eyes, used to recognise split-crease heads. Empty for eyelashes.
+    Vector3[] ClosingDelta()
     {
-        int n = uv.Length;
-        var shifts = new Vector2[n];
+        int index = source.GetBlendShapeIndex("head.e01_close");
+        int key = index < 0 ? -1 : source.GetBlendShapeFrameCount(index) - 1;
+        if (key < 0) return new Vector3[0];
+        var delta = new Vector3[vertices.Length];
+        source.GetBlendShapeFrameVertices(index, key, delta, null, null);
+        return delta;
+    }
+    static bool[] Borders(int n, int[] tri)
+    {
         var edgeCounts=new Dictionary<long,int>();
         var border=new bool[n];
         for(int k=0;k<tri.Length;k++) {
@@ -120,8 +131,12 @@ public sealed class EyelidUV : MonoBehaviour
         foreach(var pair in edgeCounts) if(pair.Value!=2) {
             border[(int)(pair.Key>>32)]=true; border[(int)(pair.Key & 0xffffffffL)]=true;
         }
-        // Give stretched triangles room to borrow texture area from the
-        // adjacent lid surface while keeping the rest of the face fixed.
+        return border;
+    }
+    // Give stretched triangles room to borrow texture area from the
+    // adjacent lid surface while keeping the rest of the face fixed.
+    static bool[] Region(int n, int[] tri, Vector3[] delta, bool ordinaryClose)
+    {
         var region = new bool[n];
 
         for (int v = 0; v < n; v++)
@@ -134,6 +149,139 @@ public sealed class EyelidUV : MonoBehaviour
                 for (int j = 0; j < 3; j++) expanded[tri[start+j]] = true;
             }
             region = expanded;
+        }
+        return region;
+    }
+    // Vertices duplicated only for hard shading share a position, movement and
+    // (almost) a UV. Returns the first vertex of each such group.
+    static int[] Weld(Vector3[] pos, Vector2[] uv, Vector3[] delta)
+    {
+        var groups=new Dictionary<Vector3,List<int>>();
+        var first=new int[pos.Length];
+        for(int v=0;v<pos.Length;v++) {
+            first[v]=v;
+            List<int> group;
+            if(!groups.TryGetValue(pos[v],out group)) groups[pos[v]]=group=new List<int>();
+            foreach(int u in group) {
+                var t=uv[v]-uv[u]; var d=delta[v]-delta[u];
+                if(Mathf.Abs(t.x)>=2e-4f || Mathf.Abs(t.y)>=2e-4f || d.sqrMagnitude>=1e-10f) continue;
+                first[v]=u;
+                break;
+            }
+            if(first[v]==v) group.Add(v);
+        }
+        return first;
+    }
+    static int[] WeldTriangles(int[] tri, int[] first)
+    {
+        var welded=new List<int>(tri.Length);
+        for(int k=0;k<tri.Length;k+=3) {
+            int a=first[tri[k]], b=first[tri[k+1]], c=first[tri[k+2]];
+            if(a==b || b==c || a==c) continue;
+            welded.Add(a); welded.Add(b); welded.Add(c);
+        }
+        return welded.ToArray();
+    }
+    static List<int>[] Neighbours(int n, int[] tri)
+    {
+        var near=new List<int>[n];
+        for(int k=0;k<tri.Length;k++) {
+            if(near[tri[k]]==null) near[tri[k]]=new List<int>();
+            near[tri[k]].Add(tri[k-k%3+(k%3+1)%3]);
+            near[tri[k]].Add(tri[k-k%3+(k%3+2)%3]);
+        }
+        return near;
+    }
+    // Duplicated vertices inside the region that are not real borders.
+    static bool[] Doubled(bool[] original, bool[] border, bool[] region, int[] first)
+    {
+        var doubled=new bool[first.Length];
+        for(int v=0;v<first.Length;v++)
+            if(original[v] && region[first[v]] && !border[first[v]]) doubled[first[v]]=true;
+        return doubled;
+    }
+    // Walk outwards from the eye opening and pin the first duplicated row, the
+    // lid margin, so makeup stays at the lashes. Rows behind it are the crease.
+    // Inner marks the vertices between the opening and that row.
+    static List<int> PinMargin(List<int>[] near, bool[] border, bool[] region, bool[] doubled, out bool[] inner)
+    {
+        var margin=new List<int>();
+        var seen=inner=new bool[border.Length];
+        var open=new Queue<int>();
+        for(int v=0;v<border.Length;v++) if(border[v] && region[v]) { seen[v]=true; open.Enqueue(v); }
+        while(open.Count>0) {
+            int v=open.Dequeue();
+            if(near[v]==null) continue;
+            foreach(int u in near[v]) {
+                if(seen[u] || border[u] || !region[u]) continue;
+                seen[u]=true;
+                if(doubled[u]) { border[u]=true; margin.Add(u); seen[u]=false; }
+                else open.Enqueue(u);
+            }
+        }
+        return margin;
+    }
+    // Head type 1 (and heads derived from it) has a hard-shaded crease above the
+    // margin, exactly where the closing lid stretches most. Pinning part of that
+    // crease as a border leaves a visible step in eyeshadow.
+    static bool HasSplitCrease(Vector3[] pos, Vector2[] uv, int[] tri, Vector3[] closing, bool[] original)
+    {
+        var first=Weld(pos,uv,closing);
+        tri=WeldTriangles(tri,first);
+        var border=Borders(pos.Length,tri);
+        var region=Region(pos.Length,tri,closing,true);
+        var doubled=Doubled(original,border,region,first);
+        var near=Neighbours(pos.Length,tri);
+        bool[] inner;
+        PinMargin(near,border,region,doubled,out inner);
+        int stretched=0;
+        for(int v=0;v<pos.Length;v++) {
+            if(!doubled[v] || border[v]) continue;
+            foreach(int u in near[v]) {
+                var e=pos[v]-pos[u];
+                if((e+closing[v]-closing[u]).sqrMagnitude<=9f*e.sqrMagnitude) continue;
+                stretched++;
+                break;
+            }
+        }
+        return stretched>=6;
+    }
+    // The strip between margin and crease moves with the margin as one piece. It
+    // is not stretched, so keep it still instead of letting the skin above drag it.
+    static void PinRigidStrip(List<int>[] near, bool[] border, bool[] region, bool[] inner, Vector3[] delta, List<int> margin)
+    {
+        float most=0;
+        foreach(var d in delta) most=Mathf.Max(most,d.magnitude);
+        var need=new float[delta.Length];
+        var open=new Queue<int>();
+        foreach(int v in margin) if(delta[v].magnitude>most*.3f) { need[v]=delta[v].magnitude*.8f; open.Enqueue(v); }
+        while(open.Count>0) {
+            int v=open.Dequeue();
+            foreach(int u in near[v]) {
+                if(border[u] || inner[u] || !region[u] || delta[u].magnitude<need[v]) continue;
+                border[u]=true; need[u]=need[v];
+                open.Enqueue(u);
+            }
+        }
+    }
+    static Vector2[] Solve(Vector3[] pos, Vector2[] uv, int[] tri, Vector3[] delta, bool ordinaryClose, Vector3[] closing)
+    {
+        int n = uv.Length;
+        var shifts = new Vector2[n];
+        var border = Borders(n, tri);
+        int[] first = null;
+        if (closing.Length == n && HasSplitCrease(pos, uv, tri, closing, border)) {
+            first = Weld(pos, uv, delta);
+            tri = WeldTriangles(tri, first);
+        }
+        var region = Region(n, tri, delta, ordinaryClose);
+        if (first != null) {
+            var original = border;
+            border = Borders(n, tri);
+            var near = Neighbours(n, tri);
+            bool[] inner;
+            var margin = PinMargin(near, border, region, Doubled(original, border, region, first), out inner);
+            PinRigidStrip(near, border, region, inner, delta, margin);
         }
         var links=new List<int>[n];
         for(int i=0;i<tri.Length;i++) {
@@ -176,6 +324,7 @@ public sealed class EyelidUV : MonoBehaviour
             }
             shifts[v]=candidate;
         }
+        if(first!=null) for(int v=0;v<n;v++) shifts[v]=shifts[first[v]];
         return shifts;
     }
     void LateUpdate()
